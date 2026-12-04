@@ -41,3 +41,54 @@ func Test_selectedRepositoriesSetIgnoresCase(t *testing.T) {
 		t.Fatalf("expected a.Difference(c) to have 1 element, got %d", got)
 	}
 }
+
+func Test_permissionsDrifted(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name      string
+		accepted  map[string]any
+		requested map[string]string
+		want      bool
+	}{
+		{
+			name:      "same permissions",
+			accepted:  map[string]any{"metadata": "read", "pull_requests": "read"},
+			requested: map[string]string{"metadata": "read", "pull_requests": "read"},
+			want:      false,
+		},
+		{
+			name:      "new permission requested",
+			accepted:  map[string]any{"metadata": "read"},
+			requested: map[string]string{"metadata": "read", "actions": "read"},
+			want:      true,
+		},
+		{
+			name:      "access level raised",
+			accepted:  map[string]any{"contents": "read"},
+			requested: map[string]string{"contents": "write"},
+			want:      true,
+		},
+		{
+			name:      "permission dropped",
+			accepted:  map[string]any{"metadata": "read", "checks": "read"},
+			requested: map[string]string{"metadata": "read"},
+			want:      true,
+		},
+		{
+			name:      "nothing accepted yet",
+			accepted:  map[string]any{},
+			requested: map[string]string{"metadata": "read"},
+			want:      false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			if got := permissionsDrifted(tt.accepted, tt.requested); got != tt.want {
+				t.Fatalf("permissionsDrifted(%v, %v) = %t, want %t", tt.accepted, tt.requested, got, tt.want)
+			}
+		})
+	}
+}
