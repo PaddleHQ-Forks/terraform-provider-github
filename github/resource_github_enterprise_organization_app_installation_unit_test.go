@@ -1,8 +1,10 @@
 package github
 
 import (
+	"maps"
 	"testing"
 
+	"github.com/google/go-github/v92/github"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
 )
 
@@ -90,5 +92,31 @@ func Test_permissionsDrifted(t *testing.T) {
 				t.Fatalf("permissionsDrifted(%v, %v) = %t, want %t", tt.accepted, tt.requested, got, tt.want)
 			}
 		})
+	}
+}
+
+func Test_installationPermissionsMap(t *testing.T) {
+	t.Parallel()
+
+	got, err := installationPermissionsMap(&github.InstallationPermissions{
+		Metadata:                         new("read"),
+		OrganizationPersonalAccessTokens: new("write"),
+		EnterpriseOrganizations:          new("read"),
+	})
+	if err != nil {
+		t.Fatalf("installationPermissionsMap: %v", err)
+	}
+	want := map[string]string{
+		"metadata":                            "read",
+		"organization_personal_access_tokens": "write",
+		"enterprise_organizations":            "read",
+	}
+	if !maps.Equal(got, want) {
+		t.Fatalf("installationPermissionsMap() = %v, want %v", got, want)
+	}
+
+	empty, err := installationPermissionsMap(nil)
+	if err != nil || len(empty) != 0 {
+		t.Fatalf("installationPermissionsMap(nil) = %v, %v; want empty map", empty, err)
 	}
 }

@@ -2,6 +2,7 @@ package github
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
@@ -159,7 +160,10 @@ func customizeEnterpriseOrganizationAppInstallationPermissionDrift(ctx context.C
 	}
 
 	accepted, _ := d.Get("permissions").(map[string]any)
-	requested := flattenInstallationPermissions(app.Permissions)
+	requested, err := installationPermissionsMap(app.Permissions)
+	if err != nil {
+		return fmt.Errorf("reading the permissions app %s requests: %w", appSlug, err)
+	}
 	if !permissionsDrifted(accepted, requested) {
 		return nil
 	}
@@ -173,6 +177,23 @@ func customizeEnterpriseOrganizationAppInstallationPermissionDrift(ctx context.C
 		return err
 	}
 	return d.SetNewComputed("events")
+}
+
+// installationPermissionsMap converts every permission go-github knows, unlike
+// flattenInstallationPermissions, which lists a subset and would hide drift in the rest.
+func installationPermissionsMap(perms *github.InstallationPermissions) (map[string]string, error) {
+	permissions := map[string]string{}
+	if perms == nil {
+		return permissions, nil
+	}
+	raw, err := json.Marshal(perms)
+	if err != nil {
+		return nil, err
+	}
+	if err := json.Unmarshal(raw, &permissions); err != nil {
+		return nil, err
+	}
+	return permissions, nil
 }
 
 // permissionsDrifted reports whether the requested permissions differ from the accepted ones.
@@ -240,7 +261,11 @@ func resourceGithubEnterpriseOrganizationAppInstallationCreate(ctx context.Conte
 	if err := d.Set("app_slug", installation.GetAppSlug()); err != nil {
 		return diag.FromErr(err)
 	}
-	if err := d.Set("permissions", flattenInstallationPermissions(installation.Permissions)); err != nil {
+	permissions, err := installationPermissionsMap(installation.Permissions)
+	if err != nil {
+		return diag.FromErr(err)
+	}
+	if err := d.Set("permissions", permissions); err != nil {
 		return diag.FromErr(err)
 	}
 	if err := d.Set("events", installation.Events); err != nil {
@@ -301,7 +326,11 @@ func resourceGithubEnterpriseOrganizationAppInstallationRead(ctx context.Context
 	if err := d.Set("app_slug", installation.GetAppSlug()); err != nil {
 		return diag.FromErr(err)
 	}
-	if err := d.Set("permissions", flattenInstallationPermissions(installation.Permissions)); err != nil {
+	permissions, err := installationPermissionsMap(installation.Permissions)
+	if err != nil {
+		return diag.FromErr(err)
+	}
+	if err := d.Set("permissions", permissions); err != nil {
 		return diag.FromErr(err)
 	}
 	if err := d.Set("events", installation.Events); err != nil {
