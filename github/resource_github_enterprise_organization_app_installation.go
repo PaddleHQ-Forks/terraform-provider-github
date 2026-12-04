@@ -2,8 +2,10 @@ package github
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"slices"
 	"strconv"
@@ -77,6 +79,26 @@ func resourceGithubEnterpriseOrganizationAppInstallation() *schema.Resource {
 				Computed:    true,
 				Description: "The slug of the installed app.",
 			},
+			"permissions": {
+				Type:        schema.TypeMap,
+				Elem:        &schema.Schema{Type: schema.TypeString},
+				Computed:    true,
+				Description: "The permissions the installation has accepted.",
+			},
+			"events": {
+				Type:        schema.TypeList,
+				Elem:        &schema.Schema{Type: schema.TypeString},
+				Computed:    true,
+				Description: "The webhook events the installation subscribes to.",
+			},
+			"auto_accept_permission_drift": {
+				Type:     schema.TypeBool,
+				Optional: true,
+				Default:  false,
+				Description: "Whether to accept the permissions the app requests when they differ from the ones the installation has accepted. " +
+					"When 'true', the plan shows the requested permissions as a change to 'permissions', and applying it re-installs the app in place, keeping 'installation_id'. " +
+					"When 'false', an organization owner accepts new permissions in the GitHub UI.",
+			},
 		},
 
 		CustomizeDiff: customdiff.All(
@@ -112,8 +134,79 @@ func resourceGithubEnterpriseOrganizationAppInstallation() *schema.Resource {
 				}
 				return nil
 			},
+			customizeEnterpriseOrganizationAppInstallationPermissionDrift,
 		),
 	}
+}
+
+// customizeEnterpriseOrganizationAppInstallationPermissionDrift plans the app's requested permissions
+// when they differ from the accepted ones, so the plan shows the change before apply accepts it.
+func customizeEnterpriseOrganizationAppInstallationPermissionDrift(ctx context.Context, d *schema.ResourceDiff, meta any) error {
+	if d.Id() == "" || !d.NewValueKnown("auto_accept_permission_drift") {
+		return nil
+	}
+	if autoAccept, _ := d.Get("auto_accept_permission_drift").(bool); !autoAccept {
+		return nil
+	}
+	owner, _ := meta.(*Owner)
+	appSlug, _ := d.Get("app_slug").(string)
+	if owner == nil || appSlug == "" {
+		return nil
+	}
+
+	app, _, err := owner.v3client.Apps.Get(ctx, appSlug)
+	if err != nil {
+		return fmt.Errorf("reading the permissions app %s requests: %w", appSlug, err)
+	}
+
+	accepted, _ := d.Get("permissions").(map[string]any)
+	requested, err := installationPermissionsMap(app.Permissions)
+	if err != nil {
+		return fmt.Errorf("reading the permissions app %s requests: %w", appSlug, err)
+	}
+	if !permissionsDrifted(accepted, requested) {
+		return nil
+	}
+
+	tflog.Info(ctx, "App requests permissions the installation has not accepted", map[string]any{
+		"app_slug":  appSlug,
+		"accepted":  accepted,
+		"requested": requested,
+	})
+	if err := d.SetNew("permissions", requested); err != nil {
+		return err
+	}
+	return d.SetNewComputed("events")
+}
+
+// installationPermissionsMap converts every permission go-github knows, unlike
+// flattenInstallationPermissions, which lists a subset and would hide drift in the rest.
+func installationPermissionsMap(perms *github.InstallationPermissions) (map[string]string, error) {
+	permissions := map[string]string{}
+	if perms == nil {
+		return permissions, nil
+	}
+	raw, err := json.Marshal(perms)
+	if err != nil {
+		return nil, err
+	}
+	if err := json.Unmarshal(raw, &permissions); err != nil {
+		return nil, err
+	}
+	return permissions, nil
+}
+
+// permissionsDrifted reports whether the requested permissions differ from the accepted ones.
+// Nothing accepted yet means the installation hasn't been read, not that it has no permissions.
+func permissionsDrifted(accepted map[string]any, requested map[string]string) bool {
+	if len(accepted) == 0 {
+		return false
+	}
+	acceptedStrings := make(map[string]string, len(accepted))
+	for k, v := range accepted {
+		acceptedStrings[k], _ = v.(string)
+	}
+	return !maps.Equal(acceptedStrings, requested)
 }
 
 func resourceGithubEnterpriseOrganizationAppInstallationCreate(ctx context.Context, d *schema.ResourceData, meta any) diag.Diagnostics {
@@ -166,6 +259,16 @@ func resourceGithubEnterpriseOrganizationAppInstallationCreate(ctx context.Conte
 		return diag.FromErr(err)
 	}
 	if err := d.Set("app_slug", installation.GetAppSlug()); err != nil {
+		return diag.FromErr(err)
+	}
+	permissions, err := installationPermissionsMap(installation.Permissions)
+	if err != nil {
+		return diag.FromErr(err)
+	}
+	if err := d.Set("permissions", permissions); err != nil {
+		return diag.FromErr(err)
+	}
+	if err := d.Set("events", installation.Events); err != nil {
 		return diag.FromErr(err)
 	}
 
@@ -221,6 +324,20 @@ func resourceGithubEnterpriseOrganizationAppInstallationRead(ctx context.Context
 		return diag.FromErr(err)
 	}
 	if err := d.Set("app_slug", installation.GetAppSlug()); err != nil {
+		return diag.FromErr(err)
+	}
+	permissions, err := installationPermissionsMap(installation.Permissions)
+	if err != nil {
+		return diag.FromErr(err)
+	}
+	if err := d.Set("permissions", permissions); err != nil {
+		return diag.FromErr(err)
+	}
+	if err := d.Set("events", installation.Events); err != nil {
+		return diag.FromErr(err)
+	}
+	// Import leaves the flag unset; record its default so an imported resource plans no change.
+	if err := d.Set("auto_accept_permission_drift", d.Get("auto_accept_permission_drift")); err != nil {
 		return diag.FromErr(err)
 	}
 
@@ -315,7 +432,50 @@ func resourceGithubEnterpriseOrganizationAppInstallationUpdate(ctx context.Conte
 		}
 	}
 
-	return nil
+	if autoAccept, _ := d.Get("auto_accept_permission_drift").(bool); autoAccept && d.HasChange("permissions") {
+		if err := acceptEnterpriseOrganizationAppInstallationPermissions(ctx, client, d, enterpriseSlug, org, installationID); err != nil {
+			return diag.FromErr(err)
+		}
+	}
+
+	return resourceGithubEnterpriseOrganizationAppInstallationRead(ctx, d, meta)
+}
+
+// acceptEnterpriseOrganizationAppInstallationPermissions re-installs the app in place, which accepts
+// the permissions it requests. It runs after the repository changes and sends the same selection, so
+// whether the install call replaces or extends the selection, the installation ends up as configured.
+func acceptEnterpriseOrganizationAppInstallationPermissions(ctx context.Context, client *github.Client, d *schema.ResourceData, enterpriseSlug, org string, installationID int64) error {
+	clientID, _ := d.Get("client_id").(string)
+	selection, _ := d.Get("repository_selection").(string)
+	selected, _ := d.Get("selected_repositories").(*schema.Set)
+	repositories := expandStringList(selected.List())
+
+	initial := repositories
+	var remainder []string
+	if len(repositories) > maxInstallationRepositoriesPerRequest {
+		initial = repositories[:maxInstallationRepositoriesPerRequest]
+		remainder = repositories[maxInstallationRepositoriesPerRequest:]
+	}
+
+	tflog.Info(ctx, "Accepting the permissions the app requests by re-installing it", map[string]any{
+		"client_id":       clientID,
+		"installation_id": installationID,
+		"org":             org,
+		"enterprise":      enterpriseSlug,
+	})
+	installation, _, err := client.Enterprise.InstallApp(ctx, enterpriseSlug, org, github.InstallAppRequest{
+		ClientID:            clientID,
+		RepositorySelection: selection,
+		Repositories:        initial,
+	})
+	if err != nil {
+		return fmt.Errorf("accepting the permissions of app %s on %s: %w", clientID, org, err)
+	}
+	if installation.GetID() != installationID {
+		return fmt.Errorf("re-installing app %s on %s created installation %d instead of updating %d", clientID, org, installation.GetID(), installationID)
+	}
+
+	return addEnterpriseOrganizationAppInstallationRepositories(ctx, client, enterpriseSlug, org, installationID, remainder)
 }
 
 func resourceGithubEnterpriseOrganizationAppInstallationDelete(ctx context.Context, d *schema.ResourceData, meta any) diag.Diagnostics {

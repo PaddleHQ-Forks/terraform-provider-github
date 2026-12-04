@@ -30,6 +30,15 @@ func TestAccGithubEnterpriseOrganizationAppInstallation(t *testing.T) {
 				repository_selection = "all"
 			}
 		`, testAccConf.enterpriseSlug, testAccConf.owner, appClientID)
+		autoAcceptConfig := fmt.Sprintf(`
+			resource "github_enterprise_organization_app_installation" "test" {
+				enterprise_slug              = "%s"
+				organization                 = "%s"
+				client_id                    = "%s"
+				repository_selection         = "all"
+				auto_accept_permission_drift = true
+			}
+		`, testAccConf.enterpriseSlug, testAccConf.owner, appClientID)
 
 		resource.Test(t, resource.TestCase{
 			PreCheck: func() {
@@ -47,6 +56,15 @@ func TestAccGithubEnterpriseOrganizationAppInstallation(t *testing.T) {
 						statecheck.ExpectKnownValue("github_enterprise_organization_app_installation.test", tfjsonpath.New("repository_selection"), knownvalue.StringExact("all")),
 						statecheck.ExpectKnownValue("github_enterprise_organization_app_installation.test", tfjsonpath.New("installation_id"), knownvalue.NotNull()),
 						statecheck.ExpectKnownValue("github_enterprise_organization_app_installation.test", tfjsonpath.New("app_slug"), knownvalue.NotNull()),
+						statecheck.ExpectKnownValue("github_enterprise_organization_app_installation.test", tfjsonpath.New("permissions"), knownvalue.MapPartial(map[string]knownvalue.Check{"metadata": knownvalue.NotNull()})),
+						statecheck.ExpectKnownValue("github_enterprise_organization_app_installation.test", tfjsonpath.New("auto_accept_permission_drift"), knownvalue.Bool(false)),
+					},
+				},
+				{
+					Config: autoAcceptConfig,
+					ConfigStateChecks: []statecheck.StateCheck{
+						statecheck.ExpectKnownValue("github_enterprise_organization_app_installation.test", tfjsonpath.New("auto_accept_permission_drift"), knownvalue.Bool(true)),
+						statecheck.ExpectKnownValue("github_enterprise_organization_app_installation.test", tfjsonpath.New("installation_id"), knownvalue.NotNull()),
 					},
 				},
 				{

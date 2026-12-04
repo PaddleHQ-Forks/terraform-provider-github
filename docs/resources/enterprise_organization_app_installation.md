@@ -40,13 +40,16 @@ resource "github_enterprise_organization_app_installation" "selected_repos" {
 
 ### Optional
 
+- `auto_accept_permission_drift` (Boolean) Whether to accept the permissions the app requests when they differ from the ones the installation has accepted. When 'true', the plan shows the requested permissions as a change to 'permissions', and applying it re-installs the app in place, keeping 'installation_id'. When 'false', an organization owner accepts new permissions in the GitHub UI.
 - `selected_repositories` (Set of String) The names of the repositories the installation can access when 'repository_selection' is 'selected'.
 
 ### Read-Only
 
 - `app_slug` (String) The slug of the installed app.
+- `events` (List of String) The webhook events the installation subscribes to.
 - `id` (String) The ID of this resource.
 - `installation_id` (String) The ID of the installation.
+- `permissions` (Map of String) The permissions the installation has accepted.
 
 ## Import
 
