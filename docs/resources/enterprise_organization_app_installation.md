@@ -51,7 +51,7 @@ resource "github_enterprise_organization_app_installation" "selected_repos" {
 - `id` (String) The ID of this resource.
 - `installation_id` (String) The ID of the installation.
 - `permissions` (Map of String) The permissions the installation has accepted.
-- `requested_permissions` (Map of String) Every permission the app requests, account permissions included. Read only when 'auto_accept_permission_drift' is 'true'.
+- `requested_permissions` (Map of String) Every permission the app requests, account permissions included. Populated only when 'auto_accept_permission_drift' is 'true'.
 
 ## Import
 

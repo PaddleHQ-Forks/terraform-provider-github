@@ -89,7 +89,7 @@ func resourceGithubEnterpriseOrganizationAppInstallation() *schema.Resource {
 				Type:        schema.TypeMap,
 				Elem:        &schema.Schema{Type: schema.TypeString},
 				Computed:    true,
-				Description: "Every permission the app requests, account permissions included. Read only when 'auto_accept_permission_drift' is 'true'.",
+				Description: "Every permission the app requests, account permissions included. Populated only when 'auto_accept_permission_drift' is 'true'.",
 			},
 			"account_permissions": {
 				Type:     schema.TypeMap,
@@ -177,15 +177,16 @@ func customizeEnterpriseOrganizationAppInstallationPermissionDrift(ctx context.C
 	}
 	held := stringMap(d.Get("permissions"))
 	account := stringMap(d.Get("account_permissions"))
-	installable := installablePermissions(requested, account)
+	installable := withoutPermissions(requested, account)
 	if !permissionsDrifted(held, installable) {
 		return nil
 	}
 
 	tflog.Info(ctx, "App requests permissions the installation has not accepted", map[string]any{
-		"app_slug":  appSlug,
-		"accepted":  held,
-		"requested": installable,
+		"app_slug":            appSlug,
+		"held":                held,
+		"requested":           requested,
+		"account_permissions": account,
 	})
 	for _, key := range []string{"permissions", "account_permissions", "events"} {
 		if err := d.SetNewComputed(key); err != nil {
@@ -213,35 +214,31 @@ func appRequestedPermissions(ctx context.Context, client *github.Client, appSlug
 	return requested, nil
 }
 
-func installablePermissions(requested, account map[string]string) map[string]string {
-	installable := make(map[string]string, len(requested))
-	for name, level := range requested {
-		if _, ok := account[name]; !ok {
-			installable[name] = level
+func withoutPermissions(permissions, exclude map[string]string) map[string]string {
+	out := make(map[string]string, len(permissions))
+	for name, level := range permissions {
+		if _, ok := exclude[name]; !ok {
+			out[name] = level
 		}
 	}
-	return installable
+	return out
 }
 
-// Right after the app's permissions are accepted, whatever is still missing is an account permission:
-// each user grants those when authorizing the app, so no installation holds them.
-func missingPermissions(requested, held map[string]string) map[string]string {
-	missing := map[string]string{}
-	for name, level := range requested {
-		if _, ok := held[name]; !ok {
-			missing[name] = level
-		}
+// accountPermissions works out which requested permissions each user grants when authorizing the app, so no
+// installation ever holds them. Nil requested means the app wasn't read, which says nothing about what was learned.
+// Right after the app's permissions are accepted, whatever is still missing is an account permission. Otherwise a
+// learned one the installation now holds was never one, so it is dropped and counts toward drift again.
+func accountPermissions(learned, requested, held map[string]string, justAccepted bool) map[string]string {
+	if requested == nil {
+		return learned
 	}
-	return missing
-}
-
-// A learned permission the installation now holds was never an account permission, so it is dropped and
-// counts toward drift again.
-func stillAccountPermissions(learned, requested, held map[string]string) map[string]string {
+	if justAccepted {
+		return withoutPermissions(requested, held)
+	}
 	account := map[string]string{}
 	for name := range learned {
-		level, requestedNow := requested[name]
-		if _, heldNow := held[name]; requestedNow && !heldNow {
+		level, stillRequested := requested[name]
+		if _, nowHeld := held[name]; stillRequested && !nowHeld {
 			account[name] = level
 		}
 	}
@@ -274,13 +271,12 @@ func installationPermissionsMap(perms *github.InstallationPermissions) (map[stri
 	return permissions, nil
 }
 
-// permissionsDrifted reports whether the requested permissions differ from the accepted ones.
-// Nothing accepted yet means the installation hasn't been read, not that it has no permissions.
-func permissionsDrifted(accepted, requested map[string]string) bool {
-	if len(accepted) == 0 {
+// Nothing held yet means the installation hasn't been read, not that it has no permissions.
+func permissionsDrifted(held, installable map[string]string) bool {
+	if len(held) == 0 {
 		return false
 	}
-	return !maps.Equal(accepted, requested)
+	return !maps.Equal(held, installable)
 }
 
 func resourceGithubEnterpriseOrganizationAppInstallationCreate(ctx context.Context, d *schema.ResourceData, meta any) diag.Diagnostics {
@@ -357,9 +353,8 @@ func resourceGithubEnterpriseOrganizationAppInstallationCreate(ctx context.Conte
 			"app_slug": installation.GetAppSlug(),
 			"error":    err.Error(),
 		})
-		requested = map[string]string{}
 	}
-	if err := setRequestedAndAccountPermissions(d, requested, missingPermissions(requested, permissions)); err != nil {
+	if err := setRequestedAndAccountPermissions(d, requested, accountPermissions(nil, requested, permissions, true)); err != nil {
 		return diag.FromErr(err)
 	}
 
@@ -427,11 +422,7 @@ func resourceGithubEnterpriseOrganizationAppInstallationRead(ctx context.Context
 	if err != nil {
 		return diag.FromErr(err)
 	}
-	account := stringMap(d.Get("account_permissions"))
-	// An app the token can't see right now says nothing about what was learned, so keep it.
-	if requested != nil {
-		account = stillAccountPermissions(account, requested, permissions)
-	}
+	account := accountPermissions(stringMap(d.Get("account_permissions")), requested, permissions, false)
 	if err := setRequestedAndAccountPermissions(d, requested, account); err != nil {
 		return diag.FromErr(err)
 	}
@@ -531,32 +522,46 @@ func resourceGithubEnterpriseOrganizationAppInstallationUpdate(ctx context.Conte
 		}
 	}
 
-	// Only the drift check leaves 'permissions' unknown in the plan, so this accepts nothing the plan didn't show.
-	autoAccept, _ := d.Get("auto_accept_permission_drift").(bool)
-	plan := d.GetRawPlan()
-	accepting := autoAccept && !plan.IsNull() && !plan.GetAttr("permissions").IsKnown()
+	accepting := planAcceptsPermissions(d)
 	if accepting {
 		if err := acceptEnterpriseOrganizationAppInstallationPermissions(ctx, client, d, enterpriseSlug, org, installationID); err != nil {
 			return diag.FromErr(err)
 		}
 	}
 
-	if diags := resourceGithubEnterpriseOrganizationAppInstallationRead(ctx, d, meta); diags.HasError() || !accepting {
+	if diags := resourceGithubEnterpriseOrganizationAppInstallationRead(ctx, d, meta); diags.HasError() {
 		return diags
 	}
-	requested := stringMap(d.Get("requested_permissions"))
+	if !accepting {
+		return nil
+	}
+
+	// Read only keeps or drops what was learned before; the re-install is what reveals new account permissions.
+	appSlug, _ := d.Get("app_slug").(string)
+	requested, err := appRequestedPermissions(ctx, client, appSlug)
+	if err != nil {
+		return diag.FromErr(err)
+	}
 	held := stringMap(d.Get("permissions"))
-	if err := setRequestedAndAccountPermissions(d, requested, missingPermissions(requested, held)); err != nil {
+	if err := setRequestedAndAccountPermissions(d, requested, accountPermissions(stringMap(d.Get("account_permissions")), requested, held, true)); err != nil {
 		return diag.FromErr(err)
 	}
 	return nil
 }
 
-// requestedPermissionsIfAutoAccept skips reading the app when nothing would use it, so an app the token
-// can't read never fails a refresh for a resource that doesn't auto-accept.
+// planAcceptsPermissions relies on the drift check being the only thing that leaves 'permissions' unknown in an
+// update plan, so a re-install never accepts permissions the plan didn't show.
+func planAcceptsPermissions(d *schema.ResourceData) bool {
+	autoAccept, _ := d.Get("auto_accept_permission_drift").(bool)
+	plan := d.GetRawPlan()
+	return autoAccept && !plan.IsNull() && !plan.GetAttr("permissions").IsKnown()
+}
+
+// requestedPermissionsIfAutoAccept returns nil, meaning the app wasn't read, when nothing would use it. That way an
+// app the token can't read never fails a refresh for a resource that doesn't auto-accept.
 func requestedPermissionsIfAutoAccept(ctx context.Context, client *github.Client, d *schema.ResourceData, appSlug string) (map[string]string, error) {
 	if autoAccept, _ := d.Get("auto_accept_permission_drift").(bool); !autoAccept || appSlug == "" {
-		return map[string]string{}, nil
+		return nil, nil
 	}
 	return appRequestedPermissions(ctx, client, appSlug)
 }

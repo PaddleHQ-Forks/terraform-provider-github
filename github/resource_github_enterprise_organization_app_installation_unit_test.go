@@ -135,44 +135,57 @@ func Test_permissionsDriftIgnoresLearnedAccountPermissions(t *testing.T) {
 	held := map[string]string{"contents": "write", "metadata": "read"}
 	requested := map[string]string{"contents": "write", "emails": "read", "metadata": "read"}
 
-	if !permissionsDrifted(held, installablePermissions(requested, map[string]string{})) {
+	if !permissionsDrifted(held, withoutPermissions(requested, map[string]string{})) {
 		t.Fatalf("an account permission not learned yet must plan one re-install")
 	}
-	if permissionsDrifted(held, installablePermissions(requested, map[string]string{"emails": "read"})) {
+	if permissionsDrifted(held, withoutPermissions(requested, map[string]string{"emails": "read"})) {
 		t.Fatalf("a learned account permission must not plan a re-install")
 	}
 
 	requested["checks"] = "write"
-	if !permissionsDrifted(held, installablePermissions(requested, map[string]string{"emails": "read"})) {
+	if !permissionsDrifted(held, withoutPermissions(requested, map[string]string{"emails": "read"})) {
 		t.Fatalf("a new installation permission must still plan a re-install")
 	}
 }
 
-func Test_missingPermissions(t *testing.T) {
+func Test_accountPermissions(t *testing.T) {
 	t.Parallel()
 
-	got := missingPermissions(
-		map[string]string{"contents": "write", "emails": "read", "followers": "read"},
-		map[string]string{"contents": "read"},
-	)
-	// A lower level means the accept hasn't landed yet, not that users grant it.
-	want := map[string]string{"emails": "read", "followers": "read"}
-	if !maps.Equal(got, want) {
-		t.Fatalf("missingPermissions() = %v, want %v", got, want)
+	requested := map[string]string{"contents": "write", "emails": "write", "checks": "write"}
+	held := map[string]string{"contents": "read", "checks": "write"}
+	tests := []struct {
+		name         string
+		learned      map[string]string
+		requested    map[string]string
+		justAccepted bool
+		want         map[string]string
+	}{
+		{
+			name:         "after an accept, only permissions missing altogether are learned",
+			requested:    requested,
+			justAccepted: true,
+			// contents is held at a lower level: the accept hasn't landed, which says nothing about who grants it.
+			want: map[string]string{"emails": "write"},
+		},
+		{
+			name:      "refresh keeps learned ones still requested and unheld, at the requested level",
+			learned:   map[string]string{"emails": "read", "followers": "read", "checks": "write"},
+			requested: requested,
+			want:      map[string]string{"emails": "write"},
+		},
+		{
+			name:    "an app that wasn't read keeps what was learned",
+			learned: map[string]string{"emails": "read"},
+			want:    map[string]string{"emails": "read"},
+		},
 	}
-}
-
-func Test_stillAccountPermissions(t *testing.T) {
-	t.Parallel()
-
-	got := stillAccountPermissions(
-		map[string]string{"emails": "read", "followers": "read", "checks": "write"},
-		map[string]string{"emails": "write", "checks": "write", "metadata": "read"},
-		map[string]string{"checks": "write", "metadata": "read"},
-	)
-	want := map[string]string{"emails": "write"}
-	if !maps.Equal(got, want) {
-		t.Fatalf("stillAccountPermissions() = %v, want %v", got, want)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			if got := accountPermissions(tt.learned, tt.requested, held, tt.justAccepted); !maps.Equal(got, tt.want) {
+				t.Fatalf("accountPermissions() = %v, want %v", got, tt.want)
+			}
+		})
 	}
 }
 
@@ -180,8 +193,8 @@ func Test_appRequestedPermissions(t *testing.T) {
 	t.Parallel()
 
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /apps/remote-agent", func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = w.Write([]byte(`{"slug":"remote-agent","permissions":{"contents":"write","emails":"read","metadata":"read"}}`))
+	mux.HandleFunc("GET /apps/example-app", func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"slug":"example-app","permissions":{"contents":"write","emails":"read","metadata":"read"}}`))
 	})
 	mux.HandleFunc("GET /apps/broken-app", func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusInternalServerError)
@@ -190,7 +203,7 @@ func Test_appRequestedPermissions(t *testing.T) {
 	t.Cleanup(server.Close)
 	client := mustCreateTestGitHubClient(t, server.URL+"/", github.WithDisableRateLimitCheck())
 
-	got, err := appRequestedPermissions(t.Context(), client, "remote-agent")
+	got, err := appRequestedPermissions(t.Context(), client, "example-app")
 	if err != nil {
 		t.Fatalf("appRequestedPermissions: %v", err)
 	}
@@ -210,6 +223,7 @@ func Test_appRequestedPermissions(t *testing.T) {
 
 // fakeEnterpriseInstallation serves one app installed on one organization, and counts re-installs.
 type fakeEnterpriseInstallation struct {
+	appStatus               int // 0 serves the app
 	appPermissions          string
 	installationPermissions string
 	installs                int
@@ -219,24 +233,20 @@ func (f *fakeEnterpriseInstallation) owner(t *testing.T) *Owner {
 	t.Helper()
 
 	installation := func() string {
-		return `{"id":1,"client_id":"Iv1","app_slug":"remote-agent","repository_selection":"all","events":[],"permissions":` + f.installationPermissions + `}`
+		return `{"id":1,"client_id":"Iv1","app_slug":"example-app","repository_selection":"all","events":[],"permissions":` + f.installationPermissions + `}`
 	}
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /apps/remote-agent", func(w http.ResponseWriter, _ *http.Request) {
-		switch f.appPermissions {
-		case "":
-			w.WriteHeader(http.StatusNotFound)
-			return
-		case "unavailable":
-			w.WriteHeader(http.StatusBadGateway)
+	mux.HandleFunc("GET /apps/example-app", func(w http.ResponseWriter, _ *http.Request) {
+		if f.appStatus != 0 {
+			w.WriteHeader(f.appStatus)
 			return
 		}
-		_, _ = w.Write([]byte(`{"slug":"remote-agent","permissions":` + f.appPermissions + `}`))
+		_, _ = w.Write([]byte(`{"slug":"example-app","permissions":` + f.appPermissions + `}`))
 	})
-	mux.HandleFunc("GET /enterprises/paddle/apps/organizations/PaddleHQ/installations", func(w http.ResponseWriter, _ *http.Request) {
+	mux.HandleFunc("GET /enterprises/example-enterprise/apps/organizations/example-org/installations", func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = w.Write([]byte(`[` + installation() + `]`))
 	})
-	mux.HandleFunc("POST /enterprises/paddle/apps/organizations/PaddleHQ/installations", func(w http.ResponseWriter, _ *http.Request) {
+	mux.HandleFunc("POST /enterprises/example-enterprise/apps/organizations/example-org/installations", func(w http.ResponseWriter, _ *http.Request) {
 		f.installs++
 		_, _ = w.Write([]byte(installation()))
 	})
@@ -248,13 +258,13 @@ func (f *fakeEnterpriseInstallation) owner(t *testing.T) *Owner {
 
 func installationState(accountPermissions map[string]string) *terraform.InstanceState {
 	attributes := map[string]string{
-		"id":                           "paddle:PaddleHQ:Iv1",
-		"enterprise_slug":              "paddle",
-		"organization":                 "PaddleHQ",
+		"id":                           "example-enterprise:example-org:Iv1",
+		"enterprise_slug":              "example-enterprise",
+		"organization":                 "example-org",
 		"client_id":                    "Iv1",
 		"repository_selection":         "all",
 		"installation_id":              "1",
-		"app_slug":                     "remote-agent",
+		"app_slug":                     "example-app",
 		"auto_accept_permission_drift": "true",
 		"permissions.%":                "2",
 		"permissions.contents":         "write",
@@ -264,13 +274,13 @@ func installationState(accountPermissions map[string]string) *terraform.Instance
 	for name, level := range accountPermissions {
 		attributes["account_permissions."+name] = level
 	}
-	return &terraform.InstanceState{ID: "paddle:PaddleHQ:Iv1", Attributes: attributes}
+	return &terraform.InstanceState{ID: "example-enterprise:example-org:Iv1", Attributes: attributes}
 }
 
 func installationConfig() *terraform.ResourceConfig {
 	return terraform.NewResourceConfigRaw(map[string]any{
-		"enterprise_slug":              "paddle",
-		"organization":                 "PaddleHQ",
+		"enterprise_slug":              "example-enterprise",
+		"organization":                 "example-org",
 		"client_id":                    "Iv1",
 		"repository_selection":         "all",
 		"auto_accept_permission_drift": true,
@@ -329,7 +339,7 @@ func Test_enterpriseOrganizationAppInstallationDrift(t *testing.T) {
 
 func Test_enterpriseOrganizationAppInstallationDriftNeedsTheApp(t *testing.T) {
 	t.Parallel()
-	fake := &fakeEnterpriseInstallation{installationPermissions: `{"contents":"write","metadata":"read"}`}
+	fake := &fakeEnterpriseInstallation{appStatus: http.StatusNotFound, installationPermissions: `{"contents":"write","metadata":"read"}`}
 
 	_, err := resourceGithubEnterpriseOrganizationAppInstallation().Diff(t.Context(), installationState(nil), installationConfig(), fake.owner(t))
 	if err == nil {
@@ -417,7 +427,7 @@ func Test_enterpriseOrganizationAppInstallationApply(t *testing.T) {
 
 func Test_enterpriseOrganizationAppInstallationReadKeepsLearnedPermissionsWhenAppIsHidden(t *testing.T) {
 	t.Parallel()
-	fake := &fakeEnterpriseInstallation{installationPermissions: `{"contents":"write","metadata":"read"}`}
+	fake := &fakeEnterpriseInstallation{appStatus: http.StatusNotFound, installationPermissions: `{"contents":"write","metadata":"read"}`}
 	r := resourceGithubEnterpriseOrganizationAppInstallation()
 	d := r.Data(installationState(map[string]string{"emails": "read"}))
 
@@ -432,12 +442,12 @@ func Test_enterpriseOrganizationAppInstallationReadKeepsLearnedPermissionsWhenAp
 // A failed create is tainted and replaced, which would re-install an app that is already installed.
 func Test_enterpriseOrganizationAppInstallationCreateSurvivesUnreadableApp(t *testing.T) {
 	t.Parallel()
-	fake := &fakeEnterpriseInstallation{appPermissions: "unavailable", installationPermissions: `{"contents":"write","metadata":"read"}`}
+	fake := &fakeEnterpriseInstallation{appStatus: http.StatusBadGateway, installationPermissions: `{"contents":"write","metadata":"read"}`}
 	r := resourceGithubEnterpriseOrganizationAppInstallation()
 	d := r.TestResourceData()
 	for key, value := range map[string]any{
-		"enterprise_slug":              "paddle",
-		"organization":                 "PaddleHQ",
+		"enterprise_slug":              "example-enterprise",
+		"organization":                 "example-org",
 		"client_id":                    "Iv1",
 		"repository_selection":         "all",
 		"auto_accept_permission_drift": true,
