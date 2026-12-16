@@ -89,14 +89,15 @@ func resourceGithubEnterpriseOrganizationAppInstallation() *schema.Resource {
 				Type:        schema.TypeMap,
 				Elem:        &schema.Schema{Type: schema.TypeString},
 				Computed:    true,
-				Description: "Every permission the app requests, account permissions included. Empty when the app can't be read.",
+				Description: "Every permission the app requests, account permissions included. Read only when 'auto_accept_permission_drift' is 'true'.",
 			},
 			"account_permissions": {
 				Type:     schema.TypeMap,
 				Elem:     &schema.Schema{Type: schema.TypeString},
 				Computed: true,
 				Description: "The requested permissions that each user grants when authorizing the app, such as 'emails'. " +
-					"An installation never holds them, so they are learned from what it still lacks after accepting the app's permissions, and left out of drift.",
+					"An installation never holds them, so they are learned from what it still lacks after accepting the app's permissions, and left out of drift. " +
+					"Import starts with none learned, so the first plan with 'auto_accept_permission_drift' re-installs the app once.",
 			},
 			"events": {
 				Type:        schema.TypeList,
@@ -168,8 +169,11 @@ func customizeEnterpriseOrganizationAppInstallationPermissionDrift(ctx context.C
 	}
 
 	requested, err := appRequestedPermissions(ctx, owner.v3client, appSlug)
-	if err != nil || requested == nil {
+	if err != nil {
 		return err
+	}
+	if requested == nil {
+		return fmt.Errorf("auto_accept_permission_drift needs to read the permissions app %s requests, but the token can't see the app", appSlug)
 	}
 	held := stringMap(d.Get("permissions"))
 	account := stringMap(d.Get("account_permissions"))
@@ -192,7 +196,7 @@ func customizeEnterpriseOrganizationAppInstallationPermissionDrift(ctx context.C
 }
 
 // appRequestedPermissions reads every permission the app requests, account permissions included.
-// An app the token can't see returns nil, so it never plans a re-install.
+// An app the token can't see returns nil, so refresh still works and the drift check can say why it can't run.
 func appRequestedPermissions(ctx context.Context, client *github.Client, appSlug string) (map[string]string, error) {
 	app, _, err := client.Apps.Get(ctx, appSlug)
 	if err != nil {
@@ -341,7 +345,7 @@ func resourceGithubEnterpriseOrganizationAppInstallationCreate(ctx context.Conte
 	if err := d.Set("events", installation.Events); err != nil {
 		return diag.FromErr(err)
 	}
-	requested, err := appRequestedPermissions(ctx, client, installation.GetAppSlug())
+	requested, err := requestedPermissionsIfAutoAccept(ctx, client, d, installation.GetAppSlug())
 	if err != nil {
 		return diag.FromErr(err)
 	}
@@ -413,7 +417,7 @@ func resourceGithubEnterpriseOrganizationAppInstallationRead(ctx context.Context
 	if err := d.Set("events", installation.Events); err != nil {
 		return diag.FromErr(err)
 	}
-	requested, err := appRequestedPermissions(ctx, client, installation.GetAppSlug())
+	requested, err := requestedPermissionsIfAutoAccept(ctx, client, d, installation.GetAppSlug())
 	if err != nil {
 		return diag.FromErr(err)
 	}
@@ -519,7 +523,8 @@ func resourceGithubEnterpriseOrganizationAppInstallationUpdate(ctx context.Conte
 
 	// Only the drift check leaves 'permissions' unknown in the plan, so this accepts nothing the plan didn't show.
 	autoAccept, _ := d.Get("auto_accept_permission_drift").(bool)
-	accepting := autoAccept && !d.GetRawPlan().GetAttr("permissions").IsKnown()
+	plan := d.GetRawPlan()
+	accepting := autoAccept && !plan.IsNull() && !plan.GetAttr("permissions").IsKnown()
 	if accepting {
 		if err := acceptEnterpriseOrganizationAppInstallationPermissions(ctx, client, d, enterpriseSlug, org, installationID); err != nil {
 			return diag.FromErr(err)
@@ -535,6 +540,15 @@ func resourceGithubEnterpriseOrganizationAppInstallationUpdate(ctx context.Conte
 		return diag.FromErr(err)
 	}
 	return nil
+}
+
+// requestedPermissionsIfAutoAccept skips reading the app when nothing would use it, so an app the token
+// can't read never fails a refresh for a resource that doesn't auto-accept.
+func requestedPermissionsIfAutoAccept(ctx context.Context, client *github.Client, d *schema.ResourceData, appSlug string) (map[string]string, error) {
+	if autoAccept, _ := d.Get("auto_accept_permission_drift").(bool); !autoAccept || appSlug == "" {
+		return map[string]string{}, nil
+	}
+	return appRequestedPermissions(ctx, client, appSlug)
 }
 
 func setRequestedAndAccountPermissions(d *schema.ResourceData, requested, account map[string]string) error {

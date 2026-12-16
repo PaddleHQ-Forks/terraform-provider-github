@@ -4,10 +4,14 @@ import (
 	"maps"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/google/go-github/v92/github"
+	"github.com/hashicorp/go-cty/cty"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
+	"github.com/hashicorp/terraform-plugin-sdk/v2/terraform"
 )
 
 func Test_hashRepositoryName(t *testing.T) {
@@ -201,5 +205,208 @@ func Test_appRequestedPermissions(t *testing.T) {
 
 	if _, err := appRequestedPermissions(t.Context(), client, "broken-app"); err == nil {
 		t.Fatalf("appRequestedPermissions(broken-app) returned no error")
+	}
+}
+
+// fakeEnterpriseInstallation serves one app installed on one organization, and counts re-installs.
+type fakeEnterpriseInstallation struct {
+	appPermissions          string
+	installationPermissions string
+	installs                int
+}
+
+func (f *fakeEnterpriseInstallation) owner(t *testing.T) *Owner {
+	t.Helper()
+
+	installation := func() string {
+		return `{"id":1,"client_id":"Iv1","app_slug":"remote-agent","repository_selection":"all","events":[],"permissions":` + f.installationPermissions + `}`
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /apps/remote-agent", func(w http.ResponseWriter, _ *http.Request) {
+		if f.appPermissions == "" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		_, _ = w.Write([]byte(`{"slug":"remote-agent","permissions":` + f.appPermissions + `}`))
+	})
+	mux.HandleFunc("GET /enterprises/paddle/apps/organizations/PaddleHQ/installations", func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`[` + installation() + `]`))
+	})
+	mux.HandleFunc("POST /enterprises/paddle/apps/organizations/PaddleHQ/installations", func(w http.ResponseWriter, _ *http.Request) {
+		f.installs++
+		_, _ = w.Write([]byte(installation()))
+	})
+	server := httptest.NewServer(mux)
+	t.Cleanup(server.Close)
+
+	return &Owner{v3client: mustCreateTestGitHubClient(t, server.URL+"/", github.WithDisableRateLimitCheck()), maxPerPage: 100}
+}
+
+func installationState(accountPermissions map[string]string) *terraform.InstanceState {
+	attributes := map[string]string{
+		"id":                           "paddle:PaddleHQ:Iv1",
+		"enterprise_slug":              "paddle",
+		"organization":                 "PaddleHQ",
+		"client_id":                    "Iv1",
+		"repository_selection":         "all",
+		"installation_id":              "1",
+		"app_slug":                     "remote-agent",
+		"auto_accept_permission_drift": "true",
+		"permissions.%":                "2",
+		"permissions.contents":         "write",
+		"permissions.metadata":         "read",
+		"account_permissions.%":        strconv.Itoa(len(accountPermissions)),
+	}
+	for name, level := range accountPermissions {
+		attributes["account_permissions."+name] = level
+	}
+	return &terraform.InstanceState{ID: "paddle:PaddleHQ:Iv1", Attributes: attributes}
+}
+
+func installationConfig() *terraform.ResourceConfig {
+	return terraform.NewResourceConfigRaw(map[string]any{
+		"enterprise_slug":              "paddle",
+		"organization":                 "PaddleHQ",
+		"client_id":                    "Iv1",
+		"repository_selection":         "all",
+		"auto_accept_permission_drift": true,
+	})
+}
+
+func plansReinstall(diff *terraform.InstanceDiff) bool {
+	if diff == nil {
+		return false
+	}
+	attr, ok := diff.Attributes["permissions.%"]
+	return ok && attr.NewComputed
+}
+
+func Test_enterpriseOrganizationAppInstallationDrift(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name           string
+		appPermissions string
+		learned        map[string]string
+		wantReinstall  bool
+	}{
+		{
+			name:           "learned account permission plans nothing",
+			appPermissions: `{"contents":"write","emails":"read","metadata":"read"}`,
+			learned:        map[string]string{"emails": "read"},
+		},
+		{
+			name:           "account permission not learned yet plans one re-install",
+			appPermissions: `{"contents":"write","emails":"read","metadata":"read"}`,
+			wantReinstall:  true,
+		},
+		{
+			name:           "new installation permission plans a re-install",
+			appPermissions: `{"checks":"write","contents":"write","emails":"read","metadata":"read"}`,
+			learned:        map[string]string{"emails": "read"},
+			wantReinstall:  true,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			fake := &fakeEnterpriseInstallation{appPermissions: tt.appPermissions, installationPermissions: `{"contents":"write","metadata":"read"}`}
+
+			diff, err := resourceGithubEnterpriseOrganizationAppInstallation().Diff(t.Context(), installationState(tt.learned), installationConfig(), fake.owner(t))
+			if err != nil {
+				t.Fatalf("Diff: %v", err)
+			}
+			if got := plansReinstall(diff); got != tt.wantReinstall {
+				t.Fatalf("plans re-install = %t, want %t (diff %v)", got, tt.wantReinstall, diff)
+			}
+		})
+	}
+}
+
+func Test_enterpriseOrganizationAppInstallationDriftNeedsTheApp(t *testing.T) {
+	t.Parallel()
+	fake := &fakeEnterpriseInstallation{installationPermissions: `{"contents":"write","metadata":"read"}`}
+
+	_, err := resourceGithubEnterpriseOrganizationAppInstallation().Diff(t.Context(), installationState(nil), installationConfig(), fake.owner(t))
+	if err == nil {
+		t.Fatalf("Diff returned no error for an app the token can't see")
+	}
+}
+
+func Test_enterpriseOrganizationAppInstallationReadKeepsLearnedPermissions(t *testing.T) {
+	t.Parallel()
+	fake := &fakeEnterpriseInstallation{
+		appPermissions:          `{"contents":"write","emails":"read","metadata":"read"}`,
+		installationPermissions: `{"contents":"write","metadata":"read"}`,
+	}
+	r := resourceGithubEnterpriseOrganizationAppInstallation()
+	d := r.Data(installationState(map[string]string{"emails": "read", "followers": "read"}))
+
+	if diags := resourceGithubEnterpriseOrganizationAppInstallationRead(t.Context(), d, fake.owner(t)); diags.HasError() {
+		t.Fatalf("Read: %v", diags)
+	}
+	if got, want := stringMap(d.Get("account_permissions")), map[string]string{"emails": "read"}; !maps.Equal(got, want) {
+		t.Fatalf("account_permissions = %v, want %v", got, want)
+	}
+	if got := stringMap(d.Get("requested_permissions")); got["emails"] != "read" || len(got) != 3 {
+		t.Fatalf("requested_permissions = %v, want the app's three permissions", got)
+	}
+}
+
+func Test_enterpriseOrganizationAppInstallationApply(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name            string
+		permissions     cty.Value
+		wantInstalls    int
+		wantAccountPerm map[string]string
+	}{
+		{
+			name:            "plan with unknown permissions re-installs and learns",
+			permissions:     cty.UnknownVal(cty.Map(cty.String)),
+			wantInstalls:    1,
+			wantAccountPerm: map[string]string{"emails": "read"},
+		},
+		{
+			name:            "plan with known permissions doesn't re-install",
+			permissions:     cty.MapVal(map[string]cty.Value{"contents": cty.StringVal("write"), "metadata": cty.StringVal("read")}),
+			wantAccountPerm: map[string]string{},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			fake := &fakeEnterpriseInstallation{
+				appPermissions:          `{"contents":"write","emails":"read","metadata":"read"}`,
+				installationPermissions: `{"contents":"write","metadata":"read"}`,
+			}
+			owner := fake.owner(t)
+			r := resourceGithubEnterpriseOrganizationAppInstallation()
+			state := installationState(nil)
+
+			diff, err := r.Diff(t.Context(), state, installationConfig(), owner)
+			if err != nil || diff == nil {
+				t.Fatalf("Diff = %v, %v; want a diff", diff, err)
+			}
+			diff.RawPlan = cty.ObjectVal(map[string]cty.Value{"permissions": tt.permissions})
+
+			newState, diags := r.Apply(t.Context(), state, diff, owner)
+			if diags.HasError() {
+				t.Fatalf("Apply: %v", diags)
+			}
+			if fake.installs != tt.wantInstalls {
+				t.Fatalf("re-installs = %d, want %d", fake.installs, tt.wantInstalls)
+			}
+			got := map[string]string{}
+			for key, value := range newState.Attributes {
+				if name, ok := strings.CutPrefix(key, "account_permissions."); ok && name != "%" {
+					got[name] = value
+				}
+			}
+			if !maps.Equal(got, tt.wantAccountPerm) {
+				t.Fatalf("account_permissions = %v, want %v", got, tt.wantAccountPerm)
+			}
+		})
 	}
 }

@@ -71,6 +71,8 @@ func TestAccGithubEnterpriseOrganizationAppInstallation(t *testing.T) {
 					ResourceName:      "github_enterprise_organization_app_installation.test",
 					ImportState:       true,
 					ImportStateVerify: true,
+					// Import can't know what an earlier accept learned, and reads the app only once auto-accept is set.
+					ImportStateVerifyIgnore: []string{"account_permissions", "requested_permissions"},
 				},
 			},
 		})
