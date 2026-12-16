@@ -85,6 +85,20 @@ func resourceGithubEnterpriseOrganizationAppInstallation() *schema.Resource {
 				Computed:    true,
 				Description: "The permissions the installation has accepted.",
 			},
+			"requested_permissions": {
+				Type:        schema.TypeMap,
+				Elem:        &schema.Schema{Type: schema.TypeString},
+				Computed:    true,
+				Description: "Every permission the app requests, account permissions included. Populated only when 'auto_accept_permission_drift' is 'true'.",
+			},
+			"account_permissions": {
+				Type:     schema.TypeMap,
+				Elem:     &schema.Schema{Type: schema.TypeString},
+				Computed: true,
+				Description: "The requested permissions that each user grants when authorizing the app, such as 'emails'. " +
+					"An installation never holds them, so they are learned from what it still lacks after accepting the app's permissions, and left out of drift. " +
+					"Import starts with none learned, so the first plan with 'auto_accept_permission_drift' re-installs the app once.",
+			},
 			"events": {
 				Type:        schema.TypeList,
 				Elem:        &schema.Schema{Type: schema.TypeString},
@@ -96,7 +110,7 @@ func resourceGithubEnterpriseOrganizationAppInstallation() *schema.Resource {
 				Optional: true,
 				Default:  false,
 				Description: "Whether to accept the permissions the app requests when they differ from the ones the installation has accepted. " +
-					"When 'true', the plan shows the requested permissions as a change to 'permissions', and applying it re-installs the app in place, keeping 'installation_id'. " +
+					"When 'true', the plan shows 'permissions' and 'account_permissions' as known after apply, and applying it re-installs the app in place, keeping 'installation_id'. " +
 					"When 'false', an organization owner accepts new permissions in the GitHub UI.",
 			},
 		},
@@ -139,8 +153,8 @@ func resourceGithubEnterpriseOrganizationAppInstallation() *schema.Resource {
 	}
 }
 
-// customizeEnterpriseOrganizationAppInstallationPermissionDrift plans the app's requested permissions
-// when they differ from the accepted ones, so the plan shows the change before apply accepts it.
+// customizeEnterpriseOrganizationAppInstallationPermissionDrift plans a re-install when the app requests permissions
+// the installation doesn't hold. What it then holds, and which requested permissions only users grant, is known after apply.
 func customizeEnterpriseOrganizationAppInstallationPermissionDrift(ctx context.Context, d *schema.ResourceDiff, meta any) error {
 	if d.Id() == "" || !d.NewValueKnown("auto_accept_permission_drift") {
 		return nil
@@ -154,29 +168,90 @@ func customizeEnterpriseOrganizationAppInstallationPermissionDrift(ctx context.C
 		return nil
 	}
 
-	app, _, err := owner.v3client.Apps.Get(ctx, appSlug)
+	requested, err := appRequestedPermissions(ctx, owner.v3client, appSlug)
 	if err != nil {
-		return fmt.Errorf("reading the permissions app %s requests: %w", appSlug, err)
+		return err
 	}
-
-	accepted, _ := d.Get("permissions").(map[string]any)
-	requested, err := installationPermissionsMap(app.Permissions)
-	if err != nil {
-		return fmt.Errorf("reading the permissions app %s requests: %w", appSlug, err)
+	if requested == nil {
+		return fmt.Errorf("auto_accept_permission_drift needs to read the permissions app %s requests, but the token can't see the app", appSlug)
 	}
-	if !permissionsDrifted(accepted, requested) {
+	held := stringMap(d.Get("permissions"))
+	account := stringMap(d.Get("account_permissions"))
+	installable := withoutPermissions(requested, account)
+	if !permissionsDrifted(held, installable) {
 		return nil
 	}
 
 	tflog.Info(ctx, "App requests permissions the installation has not accepted", map[string]any{
-		"app_slug":  appSlug,
-		"accepted":  accepted,
-		"requested": requested,
+		"app_slug":            appSlug,
+		"held":                held,
+		"requested":           requested,
+		"account_permissions": account,
 	})
-	if err := d.SetNew("permissions", requested); err != nil {
-		return err
+	for _, key := range []string{"permissions", "account_permissions", "events"} {
+		if err := d.SetNewComputed(key); err != nil {
+			return err
+		}
 	}
-	return d.SetNewComputed("events")
+	return nil
+}
+
+// appRequestedPermissions reads every permission the app requests, account permissions included.
+// An app the token can't see returns nil, so refresh still works and the drift check can say why it can't run.
+func appRequestedPermissions(ctx context.Context, client *github.Client, appSlug string) (map[string]string, error) {
+	app, _, err := client.Apps.Get(ctx, appSlug)
+	if err != nil {
+		var ghErr *github.ErrorResponse
+		if errors.As(err, &ghErr) && ghErr.Response != nil && ghErr.Response.StatusCode == http.StatusNotFound {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("reading the permissions app %s requests: %w", appSlug, err)
+	}
+	requested, err := installationPermissionsMap(app.Permissions)
+	if err != nil {
+		return nil, fmt.Errorf("reading the permissions app %s requests: %w", appSlug, err)
+	}
+	return requested, nil
+}
+
+func withoutPermissions(permissions, exclude map[string]string) map[string]string {
+	out := make(map[string]string, len(permissions))
+	for name, level := range permissions {
+		if _, ok := exclude[name]; !ok {
+			out[name] = level
+		}
+	}
+	return out
+}
+
+// accountPermissions works out which requested permissions each user grants when authorizing the app, so no
+// installation ever holds them. Nil requested means the app wasn't read, which says nothing about what was learned.
+// Right after the app's permissions are accepted, whatever is still missing is an account permission. Otherwise a
+// learned one the installation now holds was never one, so it is dropped and counts toward drift again.
+func accountPermissions(learned, requested, held map[string]string, justAccepted bool) map[string]string {
+	if requested == nil {
+		return learned
+	}
+	if justAccepted {
+		return withoutPermissions(requested, held)
+	}
+	account := map[string]string{}
+	for name := range learned {
+		level, stillRequested := requested[name]
+		if _, nowHeld := held[name]; stillRequested && !nowHeld {
+			account[name] = level
+		}
+	}
+	return account
+}
+
+func stringMap(raw any) map[string]string {
+	values, _ := raw.(map[string]any)
+	out := make(map[string]string, len(values))
+	for k, v := range values {
+		out[k], _ = v.(string)
+	}
+	return out
 }
 
 // installationPermissionsMap converts every permission go-github knows, unlike
@@ -196,17 +271,12 @@ func installationPermissionsMap(perms *github.InstallationPermissions) (map[stri
 	return permissions, nil
 }
 
-// permissionsDrifted reports whether the requested permissions differ from the accepted ones.
-// Nothing accepted yet means the installation hasn't been read, not that it has no permissions.
-func permissionsDrifted(accepted map[string]any, requested map[string]string) bool {
-	if len(accepted) == 0 {
+// Nothing held yet means the installation hasn't been read, not that it has no permissions.
+func permissionsDrifted(held, installable map[string]string) bool {
+	if len(held) == 0 {
 		return false
 	}
-	acceptedStrings := make(map[string]string, len(accepted))
-	for k, v := range accepted {
-		acceptedStrings[k], _ = v.(string)
-	}
-	return !maps.Equal(acceptedStrings, requested)
+	return !maps.Equal(held, installable)
 }
 
 func resourceGithubEnterpriseOrganizationAppInstallationCreate(ctx context.Context, d *schema.ResourceData, meta any) diag.Diagnostics {
@@ -271,8 +341,20 @@ func resourceGithubEnterpriseOrganizationAppInstallationCreate(ctx context.Conte
 	if err := d.Set("events", installation.Events); err != nil {
 		return diag.FromErr(err)
 	}
-
 	if err := addEnterpriseOrganizationAppInstallationRepositories(ctx, client, enterpriseSlug, org, installation.GetID(), remainder); err != nil {
+		return diag.FromErr(err)
+	}
+
+	// The app is installed by now, so failing here would taint it and the next apply would re-install it with a new ID.
+	// The next plan's drift check reads the app again and reports the error there.
+	requested, err := requestedPermissionsIfAutoAccept(ctx, client, d, installation.GetAppSlug())
+	if err != nil {
+		tflog.Warn(ctx, "Could not read the permissions the app requests after installing it", map[string]any{
+			"app_slug": installation.GetAppSlug(),
+			"error":    err.Error(),
+		})
+	}
+	if err := setRequestedAndAccountPermissions(d, requested, accountPermissions(nil, requested, permissions, true)); err != nil {
 		return diag.FromErr(err)
 	}
 
@@ -334,6 +416,14 @@ func resourceGithubEnterpriseOrganizationAppInstallationRead(ctx context.Context
 		return diag.FromErr(err)
 	}
 	if err := d.Set("events", installation.Events); err != nil {
+		return diag.FromErr(err)
+	}
+	requested, err := requestedPermissionsIfAutoAccept(ctx, client, d, installation.GetAppSlug())
+	if err != nil {
+		return diag.FromErr(err)
+	}
+	account := accountPermissions(stringMap(d.Get("account_permissions")), requested, permissions, false)
+	if err := setRequestedAndAccountPermissions(d, requested, account); err != nil {
 		return diag.FromErr(err)
 	}
 	// Import leaves the flag unset; record its default so an imported resource plans no change.
@@ -432,13 +522,58 @@ func resourceGithubEnterpriseOrganizationAppInstallationUpdate(ctx context.Conte
 		}
 	}
 
-	if autoAccept, _ := d.Get("auto_accept_permission_drift").(bool); autoAccept && d.HasChange("permissions") {
+	accepting := planAcceptsPermissions(d)
+	if accepting {
 		if err := acceptEnterpriseOrganizationAppInstallationPermissions(ctx, client, d, enterpriseSlug, org, installationID); err != nil {
 			return diag.FromErr(err)
 		}
 	}
 
-	return resourceGithubEnterpriseOrganizationAppInstallationRead(ctx, d, meta)
+	if diags := resourceGithubEnterpriseOrganizationAppInstallationRead(ctx, d, meta); diags.HasError() {
+		return diags
+	}
+	if !accepting {
+		return nil
+	}
+
+	// Read only keeps or drops what was learned before; the re-install is what reveals new account permissions.
+	appSlug, _ := d.Get("app_slug").(string)
+	requested, err := appRequestedPermissions(ctx, client, appSlug)
+	if err != nil {
+		return diag.FromErr(err)
+	}
+	held := stringMap(d.Get("permissions"))
+	if err := setRequestedAndAccountPermissions(d, requested, accountPermissions(stringMap(d.Get("account_permissions")), requested, held, true)); err != nil {
+		return diag.FromErr(err)
+	}
+	return nil
+}
+
+// planAcceptsPermissions relies on the drift check being the only thing that leaves 'permissions' unknown in an
+// update plan, so a re-install never accepts permissions the plan didn't show.
+func planAcceptsPermissions(d *schema.ResourceData) bool {
+	autoAccept, _ := d.Get("auto_accept_permission_drift").(bool)
+	plan := d.GetRawPlan()
+	return autoAccept && !plan.IsNull() && !plan.GetAttr("permissions").IsKnown()
+}
+
+// requestedPermissionsIfAutoAccept returns nil, meaning the app wasn't read, when nothing would use it. That way an
+// app the token can't read never fails a refresh for a resource that doesn't auto-accept.
+func requestedPermissionsIfAutoAccept(ctx context.Context, client *github.Client, d *schema.ResourceData, appSlug string) (map[string]string, error) {
+	if autoAccept, _ := d.Get("auto_accept_permission_drift").(bool); !autoAccept || appSlug == "" {
+		return nil, nil
+	}
+	return appRequestedPermissions(ctx, client, appSlug)
+}
+
+func setRequestedAndAccountPermissions(d *schema.ResourceData, requested, account map[string]string) error {
+	if requested == nil {
+		requested = map[string]string{}
+	}
+	if err := d.Set("requested_permissions", requested); err != nil {
+		return err
+	}
+	return d.Set("account_permissions", account)
 }
 
 // acceptEnterpriseOrganizationAppInstallationPermissions re-installs the app in place, which accepts
