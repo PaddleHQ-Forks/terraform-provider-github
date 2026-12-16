@@ -345,15 +345,21 @@ func resourceGithubEnterpriseOrganizationAppInstallationCreate(ctx context.Conte
 	if err := d.Set("events", installation.Events); err != nil {
 		return diag.FromErr(err)
 	}
-	requested, err := requestedPermissionsIfAutoAccept(ctx, client, d, installation.GetAppSlug())
-	if err != nil {
-		return diag.FromErr(err)
-	}
-	if err := setRequestedAndAccountPermissions(d, requested, missingPermissions(requested, permissions)); err != nil {
+	if err := addEnterpriseOrganizationAppInstallationRepositories(ctx, client, enterpriseSlug, org, installation.GetID(), remainder); err != nil {
 		return diag.FromErr(err)
 	}
 
-	if err := addEnterpriseOrganizationAppInstallationRepositories(ctx, client, enterpriseSlug, org, installation.GetID(), remainder); err != nil {
+	// The app is installed by now, so failing here would taint it and the next apply would re-install it with a new ID.
+	// The next plan's drift check reads the app again and reports the error there.
+	requested, err := requestedPermissionsIfAutoAccept(ctx, client, d, installation.GetAppSlug())
+	if err != nil {
+		tflog.Warn(ctx, "Could not read the permissions the app requests after installing it", map[string]any{
+			"app_slug": installation.GetAppSlug(),
+			"error":    err.Error(),
+		})
+		requested = map[string]string{}
+	}
+	if err := setRequestedAndAccountPermissions(d, requested, missingPermissions(requested, permissions)); err != nil {
 		return diag.FromErr(err)
 	}
 
@@ -421,8 +427,12 @@ func resourceGithubEnterpriseOrganizationAppInstallationRead(ctx context.Context
 	if err != nil {
 		return diag.FromErr(err)
 	}
-	learned := stringMap(d.Get("account_permissions"))
-	if err := setRequestedAndAccountPermissions(d, requested, stillAccountPermissions(learned, requested, permissions)); err != nil {
+	account := stringMap(d.Get("account_permissions"))
+	// An app the token can't see right now says nothing about what was learned, so keep it.
+	if requested != nil {
+		account = stillAccountPermissions(account, requested, permissions)
+	}
+	if err := setRequestedAndAccountPermissions(d, requested, account); err != nil {
 		return diag.FromErr(err)
 	}
 	// Import leaves the flag unset; record its default so an imported resource plans no change.

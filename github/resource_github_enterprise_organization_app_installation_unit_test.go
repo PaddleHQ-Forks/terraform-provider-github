@@ -223,8 +223,12 @@ func (f *fakeEnterpriseInstallation) owner(t *testing.T) *Owner {
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /apps/remote-agent", func(w http.ResponseWriter, _ *http.Request) {
-		if f.appPermissions == "" {
+		switch f.appPermissions {
+		case "":
 			w.WriteHeader(http.StatusNotFound)
+			return
+		case "unavailable":
+			w.WriteHeader(http.StatusBadGateway)
 			return
 		}
 		_, _ = w.Write([]byte(`{"slug":"remote-agent","permissions":` + f.appPermissions + `}`))
@@ -408,5 +412,45 @@ func Test_enterpriseOrganizationAppInstallationApply(t *testing.T) {
 				t.Fatalf("account_permissions = %v, want %v", got, tt.wantAccountPerm)
 			}
 		})
+	}
+}
+
+func Test_enterpriseOrganizationAppInstallationReadKeepsLearnedPermissionsWhenAppIsHidden(t *testing.T) {
+	t.Parallel()
+	fake := &fakeEnterpriseInstallation{installationPermissions: `{"contents":"write","metadata":"read"}`}
+	r := resourceGithubEnterpriseOrganizationAppInstallation()
+	d := r.Data(installationState(map[string]string{"emails": "read"}))
+
+	if diags := resourceGithubEnterpriseOrganizationAppInstallationRead(t.Context(), d, fake.owner(t)); diags.HasError() {
+		t.Fatalf("Read: %v", diags)
+	}
+	if got, want := stringMap(d.Get("account_permissions")), map[string]string{"emails": "read"}; !maps.Equal(got, want) {
+		t.Fatalf("account_permissions = %v, want %v", got, want)
+	}
+}
+
+// A failed create is tainted and replaced, which would re-install an app that is already installed.
+func Test_enterpriseOrganizationAppInstallationCreateSurvivesUnreadableApp(t *testing.T) {
+	t.Parallel()
+	fake := &fakeEnterpriseInstallation{appPermissions: "unavailable", installationPermissions: `{"contents":"write","metadata":"read"}`}
+	r := resourceGithubEnterpriseOrganizationAppInstallation()
+	d := r.TestResourceData()
+	for key, value := range map[string]any{
+		"enterprise_slug":              "paddle",
+		"organization":                 "PaddleHQ",
+		"client_id":                    "Iv1",
+		"repository_selection":         "all",
+		"auto_accept_permission_drift": true,
+	} {
+		if err := d.Set(key, value); err != nil {
+			t.Fatalf("set %s: %v", key, err)
+		}
+	}
+
+	if diags := resourceGithubEnterpriseOrganizationAppInstallationCreate(t.Context(), d, fake.owner(t)); diags.HasError() {
+		t.Fatalf("Create: %v", diags)
+	}
+	if d.Id() == "" || fake.installs != 1 {
+		t.Fatalf("id = %q, installs = %d; want the installation recorded once", d.Id(), fake.installs)
 	}
 }
